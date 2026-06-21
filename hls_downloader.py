@@ -24,6 +24,8 @@ from urllib.error import HTTPError
 from urllib.parse import unquote, urljoin, urlparse
 from urllib.request import Request, urlopen
 
+from playwright_stealth import ALL_EVASIONS_DISABLED_KWARGS, Stealth
+
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -489,7 +491,7 @@ def run_ytdlp(
     output_format = output_path.suffix.lstrip(".") or "mp4"
     command = [
         *command_prefix,
-        "--no-part",
+        # "--no-part", this option causes yt-dlp to not use tmp folder
         "--concurrent-fragments",
         str(concurrent_fragments),
         "--hls-use-mpegts",
@@ -571,12 +573,15 @@ def resolve_playlist_with_browser(
 
     found_urls: list[str] = []
 
+    stealth = Stealth(init_scripts_only=True)
+
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=headless)
         context = browser.new_context(
             user_agent=DEFAULT_USER_AGENT,
             extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
         )
+        stealth.apply_stealth_sync(context)
 
         if cookie:
             context.add_cookies(cookie_header_to_playwright_cookies(cookie, page_url))
