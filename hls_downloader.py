@@ -1,0 +1,784 @@
+#!/usr/bin/env python3
+"""Download an authorized HLS video from a page or m3u8 URL.
+
+This script fetches a video page, finds an HLS playlist URL, chooses a safe
+output filename, and delegates the actual segment download/remuxing to ffmpeg.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import importlib
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import uuid
+from collections.abc import Iterable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError
+from urllib.parse import unquote, urljoin, urlparse
+from urllib.request import Request, urlopen
+
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/149.0.0.0 Safari/537.36"
+)
+DEFAULT_OUTPUT_DIR = Path(r"C:\Users\srava\Downloads")
+DEFAULT_AUDIO_LANGUAGE = "hindi"
+
+M3U8_RE = re.compile(
+    r"(?P<url>(?:https?:)?//[^\s'\"<>\\]+?\.m3u8(?:\?[^\s'\"<>\\]*)?|[^\s'\"<>\\]+?\.m3u8(?:\?[^\s'\"<>\\]*)?)",
+    re.IGNORECASE,
+)
+TITLE_PATTERNS = [
+    re.compile(
+        r'<meta\s+property=["\']og:title["\']\s+content=["\'](?P<title>.*?)["\']',
+        re.I | re.S,
+    ),
+    re.compile(
+        r'<meta\s+name=["\']twitter:title["\']\s+content=["\'](?P<title>.*?)["\']',
+        re.I | re.S,
+    ),
+    re.compile(r"<title[^>]*>(?P<title>.*?)</title>", re.I | re.S),
+]
+QUOTED_URI_RE = re.compile(r'URI="(?P<uri>[^"]+)"')
+HLS_ATTRIBUTE_RE = re.compile(r'(?P<key>[A-Z0-9-]+)=(?P<value>"[^"]*"|[^,]*)')
+
+
+def hls_attributes(line: str) -> dict[str, str]:
+    return {
+        match.group("key"): match.group("value").strip('"')
+        for match in HLS_ATTRIBUTE_RE.finditer(line)
+    }
+
+
+def set_hls_attribute(line: str, key: str, value: str) -> str:
+    pattern = re.compile(rf'(?P<prefix>{re.escape(key)}=)("[^"]*"|[^,]*)')
+    if pattern.search(line):
+        return pattern.sub(rf"\g<prefix>{value}", line, count=1)
+    return f"{line},{key}={value}"
+
+
+def browser_like_headers(cookie: str | None) -> dict[str, str]:
+    headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "User-Agent": DEFAULT_USER_AGENT,
+    }
+
+    if cookie:
+        headers["Cookie"] = cookie
+
+    return headers
+
+
+def fetch_bytes(
+    url: str, cookie: str | None, referer: str | None = None
+) -> tuple[bytes, str]:
+    headers = browser_like_headers(cookie)
+    headers["Accept"] = "*/*"
+    if referer:
+        headers["Referer"] = referer
+
+    request = Request(url, headers=headers)
+    with urlopen(request, timeout=30) as response:
+        content_type = response.headers.get_content_type() or "application/octet-stream"
+        return response.read(), content_type
+
+
+def fetch_text(url: str, cookie: str | None) -> str:
+    data, _ = fetch_bytes(url, cookie)
+    return data.decode("utf-8", errors="replace")
+
+
+class HLSProxy:
+    def __init__(
+        self, cookie: str | None, referer: str | None, preferred_audio: str | None
+    ) -> None:
+        self.cookie = cookie
+        self.referer = referer
+        self.preferred_audio = preferred_audio
+        self._url_by_id: dict[str, str] = {}
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def base_url(self) -> str:
+        if not self._server:
+            raise RuntimeError("HLS proxy has not been started")
+        port = self._server.server_address[1]
+        return f"http://127.0.0.1:{port}"
+
+    def start(self) -> None:
+        proxy = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                proxy.handle_request(self)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._server:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._thread:
+            self._thread.join(timeout=5)
+
+    def register(self, upstream_url: str, extension: str) -> str:
+        item_id = uuid.uuid4().hex
+        self._url_by_id[item_id] = upstream_url
+        return f"{self.base_url}/{item_id}{extension}"
+
+    def handle_request(self, handler: BaseHTTPRequestHandler) -> None:
+        item_id = Path(urlparse(handler.path).path).stem
+        upstream_url = self._url_by_id.get(item_id)
+        if not upstream_url:
+            handler.send_error(404, "Unknown proxied URL")
+            return
+
+        try:
+            data, content_type = fetch_bytes(upstream_url, self.cookie, self.referer)
+            if self.looks_like_playlist(upstream_url, data, content_type):
+                data = self.rewrite_playlist(upstream_url, data)
+                content_type = "application/vnd.apple.mpegurl"
+
+            handler.send_response(200)
+            handler.send_header("Content-Type", content_type)
+            handler.send_header("Content-Length", str(len(data)))
+            handler.end_headers()
+            handler.wfile.write(data)
+        except Exception as exc:
+            handler.send_error(502, f"Failed to proxy upstream URL: {exc}")
+
+    def looks_like_playlist(self, url: str, data: bytes, content_type: str) -> bool:
+        first_bytes = data[:64].lstrip()
+        return (
+            ".m3u8" in urlparse(url).path.lower()
+            or "mpegurl" in content_type.lower()
+            or first_bytes.startswith(b"#EXTM3U")
+        )
+
+    def rewrite_playlist(self, playlist_url: str, data: bytes) -> bytes:
+        text = data.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        preferred_audio_found = any(
+            self.is_preferred_audio_media_line(line.strip(), playlist_url)
+            for line in lines
+        )
+        rewritten_lines: list[str] = []
+        expect_variant_playlist = False
+
+        for line in lines:
+            stripped = line.strip()
+
+            if self.is_audio_media_line(stripped):
+                if preferred_audio_found and not self.is_preferred_audio_media_line(
+                    stripped, playlist_url
+                ):
+                    continue
+
+                rewritten_line = self.rewrite_quoted_uri(line, playlist_url, stripped)
+                if preferred_audio_found:
+                    rewritten_line = set_hls_attribute(rewritten_line, "DEFAULT", "YES")
+                    rewritten_line = set_hls_attribute(
+                        rewritten_line, "AUTOSELECT", "YES"
+                    )
+                rewritten_lines.append(rewritten_line)
+                continue
+
+            if stripped.startswith("#EXT-X-STREAM-INF"):
+                expect_variant_playlist = True
+                rewritten_lines.append(line)
+                continue
+
+            if stripped.startswith("#") and 'URI="' in stripped:
+                rewritten_lines.append(
+                    self.rewrite_quoted_uri(line, playlist_url, stripped)
+                )
+                continue
+
+            if not stripped or stripped.startswith("#"):
+                rewritten_lines.append(line)
+                continue
+
+            upstream_url = urljoin(playlist_url, stripped)
+            extension = (
+                ".m3u8"
+                if expect_variant_playlist or ".m3u8" in stripped.lower()
+                else ".ts"
+            )
+            rewritten_lines.append(self.register(upstream_url, extension))
+            expect_variant_playlist = False
+
+        return ("\n".join(rewritten_lines) + "\n").encode("utf-8")
+
+    def is_audio_media_line(self, stripped_line: str) -> bool:
+        if not stripped_line.startswith("#EXT-X-MEDIA"):
+            return False
+        return hls_attributes(stripped_line).get("TYPE", "").upper() == "AUDIO"
+
+    def is_preferred_audio_media_line(
+        self, stripped_line: str, playlist_url: str
+    ) -> bool:
+        if not self.preferred_audio or not self.is_audio_media_line(stripped_line):
+            return False
+
+        attrs = hls_attributes(stripped_line)
+        language = attrs.get("LANGUAGE", "").lower()
+        preferred = self.preferred_audio.lower()
+        aliases = self.audio_language_aliases(preferred)
+
+        if language in aliases:
+            return True
+
+        searchable_parts = [
+            attrs.get("NAME", ""),
+            attrs.get("URI", ""),
+            urljoin(playlist_url, attrs.get("URI", "")) if attrs.get("URI") else "",
+        ]
+        searchable = " ".join(searchable_parts).lower()
+        return any(alias in searchable for alias in aliases if len(alias) > 2)
+
+    def audio_language_aliases(self, preferred: str) -> set[str]:
+        aliases = {preferred}
+        if preferred in {"hindi", "hin", "hi"}:
+            aliases.update({"hindi", "hin", "hi", "hi-in"})
+        return aliases
+
+    def rewrite_quoted_uri(
+        self, line: str, playlist_url: str, stripped_line: str
+    ) -> str:
+        def replace(match: re.Match[str]) -> str:
+            upstream_url = urljoin(playlist_url, match.group("uri"))
+            extension = self.extension_for_quoted_uri(upstream_url, stripped_line)
+            proxied_url = self.register(upstream_url, extension)
+            return f'URI="{proxied_url}"'
+
+        return QUOTED_URI_RE.sub(replace, line)
+
+    def extension_for_quoted_uri(self, upstream_url: str, stripped_line: str) -> str:
+        if stripped_line.startswith("#EXT-X-MEDIA"):
+            return ".m3u8"
+        if stripped_line.startswith("#EXT-X-KEY"):
+            return ".key"
+        if stripped_line.startswith("#EXT-X-MAP"):
+            return ".ts"
+
+        path = urlparse(upstream_url).path
+        return Path(path).suffix or ".bin"
+
+
+def normalize_possible_js_string(value: str) -> str:
+    """Undo common escaping found inside inline scripts/JSON."""
+    value = html.unescape(value)
+    value = value.replace("\\/", "/")
+
+    # Some pages include URLs as unicode-escaped JSON strings.
+    if "\\u" in value or "\\x" in value:
+        try:
+            value = bytes(value, "utf-8").decode("unicode_escape")
+        except UnicodeDecodeError:
+            pass
+
+    return value
+
+
+def extract_m3u8_urls(page_url: str, text: str) -> list[str]:
+    normalized = normalize_possible_js_string(text)
+    urls: list[str] = []
+
+    for match in M3U8_RE.finditer(normalized):
+        raw_url = match.group("url")
+        url = unquote(raw_url)
+
+        if url.startswith("//"):
+            url = f"{urlparse(page_url).scheme}:{url}"
+        else:
+            url = urljoin(page_url, url)
+
+        if url not in urls:
+            urls.append(url)
+
+    return urls
+
+
+def choose_playlist(urls: Iterable[str]) -> str | None:
+    urls = list(urls)
+    if not urls:
+        return None
+
+    # Prefer a master playlist if present; otherwise use the first variant found.
+    for url in urls:
+        if "master" in url.lower():
+            return url
+
+    return urls[0]
+
+
+def cookie_header_to_playwright_cookies(
+    cookie: str, page_url: str
+) -> list[dict[str, object]]:
+    parsed = urlparse(page_url)
+    domain = parsed.hostname or ""
+    secure = parsed.scheme == "https"
+    cookies: list[dict[str, object]] = []
+
+    for chunk in cookie.split(";"):
+        if "=" not in chunk:
+            continue
+
+        name, value = chunk.split("=", 1)
+        name = name.strip()
+        value = value.strip()
+
+        if not name:
+            continue
+
+        cookies.append(
+            {
+                "name": name,
+                "value": value,
+                "domain": domain,
+                "path": "/",
+                "secure": secure,
+                "httpOnly": False,
+                "sameSite": "Lax",
+            }
+        )
+
+    return cookies
+
+
+def extract_title(page_url: str, text: str) -> str:
+    for pattern in TITLE_PATTERNS:
+        match = pattern.search(text)
+        if match:
+            title = re.sub(r"\s+", " ", html.unescape(match.group("title"))).strip()
+            if title:
+                return title
+
+    parsed = urlparse(page_url)
+    fallback = Path(parsed.path.rstrip("/")).name or parsed.netloc or "video"
+    return unquote(fallback)
+
+
+def safe_filename(name: str, default: str = "video") -> str:
+    name = html.unescape(name).strip()
+    name = re.sub(r"[\\/:*?\"<>|]+", " ", name)
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    return name[:180] or default
+
+
+def ffmpeg_headers(referer: str | None, cookie: str | None) -> str:
+    headers = [
+        "Accept: */*",
+        "Accept-Language: en-US,en;q=0.9",
+        f"User-Agent: {DEFAULT_USER_AGENT}",
+    ]
+
+    if referer:
+        headers.append(f"Referer: {referer}")
+    if cookie:
+        headers.append(f"Cookie: {cookie}")
+
+    return "\r\n".join(headers) + "\r\n"
+
+
+def resolve_executable(executable: str, install_hint: str) -> str:
+    resolved = shutil.which(executable) or executable
+    if not Path(resolved).exists() and not shutil.which(resolved):
+        raise RuntimeError(install_hint)
+    return resolved
+
+
+def resolve_optional_executable(executable: str) -> str | None:
+    resolved = shutil.which(executable)
+    if resolved:
+        return resolved
+
+    path = Path(executable)
+    if path.exists():
+        return str(path)
+
+    return None
+
+
+def run_ffmpeg(
+    input_url: str,
+    output_path: Path,
+    referer: str | None,
+    cookie: str | None,
+    ffmpeg_path: str,
+) -> None:
+    resolved_ffmpeg = resolve_executable(
+        ffmpeg_path,
+        "ffmpeg was not found. Add it to PATH or pass --ffmpeg with the "
+        "full path to ffmpeg.exe.",
+    )
+
+    command = [
+        resolved_ffmpeg,
+        "-hide_banner",
+        "-y",
+        "-http_persistent",
+        "0",
+        "-reconnect",
+        "1",
+        "-reconnect_streamed",
+        "1",
+        "-reconnect_delay_max",
+        "5",
+        "-headers",
+        ffmpeg_headers(referer, cookie),
+        "-protocol_whitelist",
+        "file,http,https,tcp,tls,crypto,data",
+        "-allowed_extensions",
+        "ALL",
+        "-f",
+        "hls",
+        "-i",
+        input_url,
+        "-c",
+        "copy",
+        str(output_path),
+    ]
+
+    print("Running ffmpeg with HLS allowed_extensions=ALL")
+    _ = subprocess.run(command, check=True)
+
+
+def ytdlp_command_prefix(yt_dlp_path: str) -> list[str] | None:
+    resolved_ytdlp = shutil.which(yt_dlp_path)
+    if resolved_ytdlp:
+        return [resolved_ytdlp]
+
+    try:
+        importlib.import_module("yt_dlp")
+    except ImportError:
+        return None
+
+    return [sys.executable, "-m", "yt_dlp"]
+
+
+def run_ytdlp(
+    input_url: str,
+    output_path: Path,
+    yt_dlp_path: str,
+    ffmpeg_path: str,
+    concurrent_fragments: int,
+) -> None:
+    command_prefix = ytdlp_command_prefix(yt_dlp_path)
+    if not command_prefix:
+        raise RuntimeError(
+            "yt-dlp was not found. Install it with 'python -m pip install yt-dlp' "
+            "or use --engine ffmpeg."
+        )
+
+    output_format = output_path.suffix.lstrip(".") or "mp4"
+    command = [
+        *command_prefix,
+        "--no-part",
+        "--concurrent-fragments",
+        str(concurrent_fragments),
+        "--hls-use-mpegts",
+        "--merge-output-format",
+        output_format,
+        "--remux-video",
+        output_format,
+        "-o",
+        str(output_path),
+    ]
+
+    resolved_ffmpeg = resolve_optional_executable(ffmpeg_path)
+    if resolved_ffmpeg:
+        command.extend(["--ffmpeg-location", resolved_ffmpeg])
+    else:
+        print(
+            "Warning: ffmpeg was not found by the script. yt-dlp can download "
+            "separate audio/video files, but muxing requires ffmpeg. Pass "
+            "--ffmpeg with the full path to ffmpeg.exe if merging fails."
+        )
+
+    command.append(input_url)
+
+    print(f"Running yt-dlp with {concurrent_fragments} concurrent fragments")
+    _ = subprocess.run(command, check=True)
+
+
+def run_downloader(
+    playlist_url: str,
+    output_path: Path,
+    referer: str | None,
+    cookie: str | None,
+    ffmpeg_path: str,
+    yt_dlp_path: str,
+    engine: str,
+    concurrent_fragments: int,
+    preferred_audio: str | None,
+) -> None:
+    proxy = HLSProxy(cookie=cookie, referer=referer, preferred_audio=preferred_audio)
+    proxy.start()
+    input_url = proxy.register(playlist_url, ".m3u8")
+
+    try:
+        selected_engine = engine
+        if selected_engine == "auto":
+            selected_engine = (
+                "yt-dlp" if ytdlp_command_prefix(yt_dlp_path) else "ffmpeg"
+            )
+
+        print(f"Downloading to: {output_path}")
+        print(f"Using local HLS proxy: {input_url}")
+        print(f"Downloader engine: {selected_engine}")
+        if preferred_audio:
+            print(f"Preferred audio language: {preferred_audio}")
+
+        if selected_engine == "yt-dlp":
+            run_ytdlp(
+                input_url, output_path, yt_dlp_path, ffmpeg_path, concurrent_fragments
+            )
+        else:
+            run_ffmpeg(input_url, output_path, referer, cookie, ffmpeg_path)
+    finally:
+        proxy.stop()
+
+
+def resolve_playlist_with_browser(
+    page_url: str, cookie: str | None, timeout_ms: int, headless: bool
+) -> tuple[str, str]:
+    try:
+        playwright_sync_api: Any = importlib.import_module("playwright.sync_api")
+        playwright_timeout_error = playwright_sync_api.TimeoutError
+        sync_playwright = playwright_sync_api.sync_playwright
+    except ImportError as exc:
+        message = (
+            "Playwright is required for --browser mode. Install it with: "
+            "pip install playwright && python -m playwright install chromium"
+        )
+        raise RuntimeError(message) from exc
+
+    found_urls: list[str] = []
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=headless)
+        context = browser.new_context(
+            user_agent=DEFAULT_USER_AGENT,
+            extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+        )
+
+        if cookie:
+            context.add_cookies(cookie_header_to_playwright_cookies(cookie, page_url))
+
+        page = context.new_page()
+
+        def remember_m3u8_url(url: str) -> None:
+            if ".m3u8" in url.lower() and url not in found_urls:
+                found_urls.append(url)
+
+        page.on("request", lambda request: remember_m3u8_url(request.url))
+        page.on("response", lambda response: remember_m3u8_url(response.url))
+        page.goto(page_url, wait_until="domcontentloaded", timeout=timeout_ms)
+
+        try:
+            request = page.wait_for_event(
+                "request",
+                predicate=lambda req: ".m3u8" in req.url.lower(),
+                timeout=timeout_ms,
+            )
+            remember_m3u8_url(request.url)
+        except playwright_timeout_error:
+            pass
+
+        title = (
+            page.title() or Path(urlparse(page_url).path.rstrip("/")).name or "video"
+        )
+        page_html = page.content()
+        browser.close()
+
+    playlist_url = choose_playlist(found_urls) or choose_playlist(
+        extract_m3u8_urls(page_url, page_html)
+    )
+    if not playlist_url:
+        message = (
+            "No .m3u8 URL was captured from the browser session. The video may "
+            "need user interaction, a fresher cookie, or DRM-protected playback."
+        )
+        raise RuntimeError(message)
+
+    return playlist_url, title
+
+
+def resolve_playlist_from_page(page_url: str, cookie: str | None) -> tuple[str, str]:
+    page_text = fetch_text(page_url, cookie)
+
+    playlist_url = choose_playlist(extract_m3u8_urls(page_url, page_text))
+    if not playlist_url:
+        message = (
+            "No .m3u8 URL was found in the page HTML. The site may generate it "
+            "after JavaScript runs; pass --m3u8 with the playlist URL copied "
+            "from the browser network tab, or use --dump-html to inspect the page."
+        )
+        raise RuntimeError(message)
+
+    title = extract_title(page_url, page_text)
+    return playlist_url, title
+
+
+def dump_html(page_url: str, cookie: str | None, output_dir: Path) -> Path:
+    page_text = fetch_text(page_url, cookie)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    path = output_dir / "page.html"
+    _ = path.write_text(page_text, encoding="utf-8")
+    return path
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Find an HLS playlist from a video page and download it with ffmpeg.",
+    )
+    parser.add_argument(
+        "url",
+        help="Video page URL. If --m3u8 is used, this is used as the Referer.",
+    )
+    parser.add_argument(
+        "--m3u8",
+        help="Known HLS playlist URL. Use this when the page builds the stream with JavaScript.",
+    )
+    parser.add_argument(
+        "--cookie",
+        help="Cookie header value, for example: 'fireplayer_player=abc123'.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=str(DEFAULT_OUTPUT_DIR),
+        help=f"Directory where the video will be saved. Default: {DEFAULT_OUTPUT_DIR}",
+    )
+    parser.add_argument(
+        "--name",
+        help="Output filename without extension. Defaults to the page title.",
+    )
+    parser.add_argument(
+        "--ext",
+        default="mp4",
+        help="Output container extension. Default: mp4",
+    )
+    parser.add_argument(
+        "--ffmpeg",
+        default="ffmpeg",
+        help="ffmpeg executable or full path to ffmpeg.exe. Default: ffmpeg",
+    )
+    parser.add_argument(
+        "--yt-dlp",
+        default="yt-dlp",
+        help="yt-dlp executable or full path. Default: yt-dlp",
+    )
+    parser.add_argument(
+        "--engine",
+        choices=["auto", "yt-dlp", "ffmpeg"],
+        default="auto",
+        help="Download engine. auto uses yt-dlp if installed, otherwise ffmpeg.",
+    )
+    parser.add_argument(
+        "--concurrent-fragments",
+        type=int,
+        default=16,
+        help="Number of HLS fragments to download in parallel with yt-dlp. Default: 16",
+    )
+    parser.add_argument(
+        "--audio-language",
+        default=DEFAULT_AUDIO_LANGUAGE,
+        help="Preferred audio language for HLS alternate audio. Default: hindi",
+    )
+    parser.add_argument(
+        "--browser",
+        action="store_true",
+        help="Use browser capture. This is already the default unless --html-only is set.",
+    )
+    parser.add_argument(
+        "--html-only",
+        action="store_true",
+        help="Skip browser capture and search only the initial page HTML.",
+    )
+    parser.add_argument(
+        "--browser-timeout",
+        type=int,
+        default=15000,
+        help="Browser capture timeout in milliseconds. Default: 15000",
+    )
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run Chromium in headless mode. By default, the browser is visible.",
+    )
+    parser.add_argument(
+        "--dump-html",
+        action="store_true",
+        help="Save the fetched page HTML to output-dir/page.html and exit.",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    output_dir = Path(args.output_dir)
+    try:
+        if args.dump_html:
+            path = dump_html(args.url, args.cookie, output_dir)
+            print(f"Saved HTML to: {path}")
+            return 0
+
+        if args.m3u8:
+            playlist_url = args.m3u8
+            title = (
+                args.name or Path(urlparse(args.url).path.rstrip("/")).name or "video"
+            )
+        elif args.html_only:
+            playlist_url, title = resolve_playlist_from_page(args.url, args.cookie)
+        else:
+            playlist_url, title = resolve_playlist_with_browser(
+                args.url, args.cookie, args.browser_timeout, args.headless
+            )
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+        filename = safe_filename(args.name or title)
+        output_path = output_dir / f"{filename}.{args.ext.lstrip('.')}"
+
+        print(f"HLS playlist: {playlist_url}")
+        run_downloader(
+            playlist_url=playlist_url,
+            output_path=output_path,
+            referer=args.url,
+            cookie=args.cookie,
+            ffmpeg_path=args.ffmpeg,
+            yt_dlp_path=args.yt_dlp,
+            engine=args.engine,
+            concurrent_fragments=args.concurrent_fragments,
+            preferred_audio=args.audio_language,
+        )
+        return 0
+    except HTTPError as exc:
+        print(f"HTTP error: {exc}", file=sys.stderr)
+    except subprocess.CalledProcessError as exc:
+        print(
+            f"download command failed with exit code {exc.returncode}", file=sys.stderr
+        )
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Environment/config secrets
+.env
+.env.*
+
+# Editor/OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Logs/debug dumps
+*.log
+debug/
+page.html
+
+# Download outputs and temporary fragments
+downloads/
+*.part
+*.part-Frag*
+*.ytdl
+*.temp
+*.tmp
+*.ts
+*.m4s
+
+# Media outputs
+*.mp4
+*.mkv
+*.webm
+*.m4a
+*.aac
