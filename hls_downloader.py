@@ -8,15 +8,18 @@ output filename, and delegates the actual segment download/remuxing to ffmpeg.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import html
 import importlib
+import random
 import re
 import shutil
 import subprocess
 import sys
 import threading
+import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -31,7 +34,11 @@ DEFAULT_USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/149.0.0.0 Safari/537.36"
 )
-DEFAULT_OUTPUT_DIR = Path(r"C:\Users\srava\Downloads")
+DEFAULT_OUTPUT_DIR = Path.home() / "Downloads"
+# Persistent Chromium profile so a solved Cloudflare clearance (cf_clearance)
+# survives across navigations and across runs, avoiding a fresh challenge per
+# episode.
+DEFAULT_PROFILE_DIR = Path.home() / ".hls-downloader" / "chrome-profile"
 DEFAULT_AUDIO_LANGUAGE = "hindi"
 
 M3U8_RE = re.compile(
@@ -363,6 +370,20 @@ def cookie_header_to_playwright_cookies(
     return cookies
 
 
+def playwright_cookies_to_header(cookies: list[dict[str, Any]]) -> str:
+    """Turn Playwright ``context.cookies()`` into a ``Cookie:`` header string.
+
+    The browser earns cookies like ``cf_clearance`` by solving Cloudflare's
+    challenge; passing them to the yt-dlp/ffmpeg download path lets those tools
+    reuse the same clearance instead of being challenged again per request.
+    """
+    return "; ".join(
+        f"{cookie['name']}={cookie['value']}"
+        for cookie in cookies
+        if cookie.get("name")
+    )
+
+
 def extract_title(page_url: str, text: str) -> str:
     for pattern in TITLE_PATTERNS:
         match = pattern.search(text)
@@ -492,6 +513,10 @@ def run_ytdlp(
     command = [
         *command_prefix,
         # "--no-part", this option causes yt-dlp to not use tmp folder
+        # Pick the highest-resolution video plus best audio, falling back to
+        # the best single combined stream when separate tracks are unavailable.
+        "-f",
+        "bv*+ba/b",
         "--concurrent-fragments",
         str(concurrent_fragments),
         "--hls-use-mpegts",
@@ -557,64 +582,244 @@ def run_downloader(
         proxy.stop()
 
 
-def resolve_playlist_with_browser(
-    page_url: str, cookie: str | None, timeout_ms: int, headless: bool
-) -> tuple[str, str]:
+def _import_playwright() -> Any:
     try:
-        playwright_sync_api: Any = importlib.import_module("playwright.sync_api")
-        playwright_timeout_error = playwright_sync_api.TimeoutError
-        sync_playwright = playwright_sync_api.sync_playwright
+        return importlib.import_module("playwright.sync_api")
     except ImportError as exc:
         message = (
-            "Playwright is required for --browser mode. Install it with: "
+            "Playwright is required for browser capture. Install it with: "
             "pip install playwright && python -m playwright install chromium"
         )
         raise RuntimeError(message) from exc
 
-    found_urls: list[str] = []
 
+class CapturePage:
+    """A single reused browser tab plus the .m3u8 URLs it has observed.
+
+    The site's Cloudflare re-challenges on every fresh top-level ``page.goto``,
+    but navigating from *within* an already-cleared document (via
+    ``location.assign``) does not. So we do a real ``goto`` only for the first
+    episode (where the user solves the challenge once), then reach every later
+    episode with in-page navigation — turning a per-episode challenge into a
+    once-per-run one. Network listeners are attached once; the found-URL list is
+    cleared per navigation so captures don't bleed between episodes.
+    """
+
+    def __init__(self, context: Any) -> None:
+        self.context = context
+        # A persistent context opens with a blank page already; reuse it instead
+        # of leaving an extra empty tab around.
+        self.page = context.pages[0] if context.pages else context.new_page()
+        self.found_urls: list[str] = []
+        self._navigated_once = False
+
+        self.page.on("request", lambda request: self._remember(request.url))
+        self.page.on("response", lambda response: self._remember(response.url))
+
+    def _remember(self, url: str) -> None:
+        if ".m3u8" in url.lower() and url not in self.found_urls:
+            self.found_urls.append(url)
+
+    def reset(self) -> None:
+        self.found_urls.clear()
+
+    def navigate(self, url: str, timeout_ms: int) -> None:
+        """Go to ``url``: a real load the first time, in-page navigation after.
+
+        The first navigation uses ``page.goto`` (the user solves Cloudflare's
+        challenge once). Every later navigation uses ``location.assign`` from the
+        cleared document, which the site does not re-challenge.
+        """
+        if not self._navigated_once:
+            self.page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            self._navigated_once = True
+            return
+
+        self.page.evaluate("(u) => window.location.assign(u)", url)
+        with contextlib.suppress(Exception):
+            self.page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+
+
+@contextlib.contextmanager
+def browser_session(
+    headless: bool,
+    cookie: str | None,
+    cookie_url: str | None = None,
+    profile_dir: Path | None = None,
+) -> Iterator[CapturePage]:
+    """Open one persistent Chromium tab and yield a reusable ``CapturePage``.
+
+    The browser uses an on-disk profile (``profile_dir``) so a solved Cloudflare
+    clearance persists across navigations and across runs — once verified, later
+    episodes reuse the clearance instead of being challenged again. Reusing a
+    single context/tab also avoids relaunching the browser per episode. Cookies
+    (if given) are added once for the host derived from ``cookie_url``.
+    """
+    playwright_sync_api = _import_playwright()
     stealth = Stealth(init_scripts_only=True)
+    profile_dir = profile_dir or DEFAULT_PROFILE_DIR
+    profile_dir.mkdir(parents=True, exist_ok=True)
 
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=headless)
-        context = browser.new_context(
+    with playwright_sync_api.sync_playwright() as playwright:
+        context = playwright.chromium.launch_persistent_context(
+            str(profile_dir),
+            headless=headless,
             user_agent=DEFAULT_USER_AGENT,
             extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
         )
         stealth.apply_stealth_sync(context)
 
-        if cookie:
-            context.add_cookies(cookie_header_to_playwright_cookies(cookie, page_url))
-
-        page = context.new_page()
-
-        def remember_m3u8_url(url: str) -> None:
-            if ".m3u8" in url.lower() and url not in found_urls:
-                found_urls.append(url)
-
-        page.on("request", lambda request: remember_m3u8_url(request.url))
-        page.on("response", lambda response: remember_m3u8_url(response.url))
-        page.goto(page_url, wait_until="domcontentloaded", timeout=timeout_ms)
+        if cookie and cookie_url:
+            context.add_cookies(
+                cookie_header_to_playwright_cookies(cookie, cookie_url)
+            )
 
         try:
-            request = page.wait_for_event(
-                "request",
-                predicate=lambda req: ".m3u8" in req.url.lower(),
-                timeout=timeout_ms,
-            )
-            remember_m3u8_url(request.url)
-        except playwright_timeout_error:
-            pass
+            yield CapturePage(context)
+        finally:
+            context.close()
 
-        title = (
-            page.title() or Path(urlparse(page_url).path.rstrip("/")).name or "video"
-        )
-        page_html = page.content()
-        browser.close()
 
-    playlist_url = choose_playlist(found_urls) or choose_playlist(
+# Markers that indicate we're still looking at a Cloudflare challenge page
+# rather than the real video page.
+CLOUDFLARE_MARKERS = (
+    "just a moment",
+    "checking your browser",
+    "cf-challenge",
+    "challenge-platform",
+    "verify you are human",
+)
+
+
+def looks_like_cloudflare_challenge(title: str, html_text: str) -> bool:
+    haystack = f"{title}\n{html_text[:4000]}".lower()
+    return any(marker in haystack for marker in CLOUDFLARE_MARKERS)
+
+
+def safe_page_title(page: Any) -> str:
+    """Read page.title(), tolerating a page that is mid-navigation."""
+    try:
+        return page.title()
+    except Exception:
+        return ""
+
+
+def safe_page_content(page: Any) -> str:
+    """Read page.content(), tolerating a page that is mid-navigation.
+
+    Players and ad frames on these sites trigger redirects/reloads, and
+    Playwright raises if we read while the DOM is being swapped. Returning an
+    empty string lets the caller fall back to network-captured URLs instead of
+    crashing the whole batch.
+    """
+    try:
+        return page.content()
+    except Exception:
+        return ""
+
+
+# Markers that indicate a missing/unavailable episode page rather than a player.
+NOT_FOUND_MARKERS = (
+    "page not found",
+    "404 not found",
+    "nothing was found",
+    "error 404",
+)
+
+
+def page_is_not_found(title: str, html_text: str) -> bool:
+    haystack = f"{title}\n{html_text[:4000]}".lower()
+    return any(marker in haystack for marker in NOT_FOUND_MARKERS)
+
+
+def wait_past_cloudflare(page: Any, timeout_ms: int) -> None:
+    """Give a Cloudflare interstitial time to clear before we read the page.
+
+    Cloudflare serves a challenge page first and only swaps in the real content
+    (and sets ``cf_clearance``) once its JS finishes. We poll until the page no
+    longer looks like a challenge, then let the network settle.
+    """
+    deadline = time.monotonic() + timeout_ms / 1000
+    while time.monotonic() < deadline:
+        if not looks_like_cloudflare_challenge(
+            safe_page_title(page), safe_page_content(page)
+        ):
+            break
+        page.wait_for_timeout(500)
+
+    # Let late XHRs (the player fetching its .m3u8) settle once cleared.
+    with contextlib.suppress(Exception):
+        page.wait_for_load_state("networkidle", timeout=timeout_ms)
+
+
+def capture_playlist_on_page(
+    capture: CapturePage, page_url: str, timeout_ms: int
+) -> tuple[str | None, str | None, str]:
+    """Navigate the reused tab to ``page_url`` and capture its HLS playlist.
+
+    Waits past any Cloudflare challenge, then polls for the player's ``.m3u8``
+    across the full timeout window (the player often requests it a few seconds
+    after the page settles). Returns ``(playlist_url, title, cookie_header)`` and
+    never raises on a missing ``.m3u8`` (returns ``None``), so batch mode can
+    skip and continue.
+    """
+    page = capture.page
+    capture.reset()
+
+    # First episode does a real load (user solves Cloudflare once); later
+    # episodes navigate in-page, which the site does not re-challenge.
+    capture.navigate(page_url, timeout_ms)
+    wait_past_cloudflare(page, timeout_ms)
+
+    # A genuinely missing episode shows a "not found" page; skip fast instead of
+    # polling the full timeout for a .m3u8 that will never appear. (In-page
+    # navigation gives no HTTP status, so we detect it from the page itself.)
+    if page_is_not_found(safe_page_title(page), safe_page_content(page)):
+        return None, None, ""
+
+    # The player frequently requests the .m3u8 only after the page settles.
+    # The network listeners on CapturePage record it whenever it arrives, so we
+    # poll the captured list across the full window instead of relying on a
+    # single wait that might start after the request already fired.
+    deadline = time.monotonic() + timeout_ms / 1000
+    while not capture.found_urls and time.monotonic() < deadline:
+        page.wait_for_timeout(500)
+
+    title = (
+        safe_page_title(page)
+        or Path(urlparse(page_url).path.rstrip("/")).name
+        or "video"
+    )
+    page_html = safe_page_content(page)
+    cookie_header = playwright_cookies_to_header(capture.context.cookies())
+
+    playlist_url = choose_playlist(capture.found_urls) or choose_playlist(
         extract_m3u8_urls(page_url, page_html)
     )
+    return playlist_url, title, cookie_header
+
+
+def resolve_playlist_with_browser(
+    page_url: str,
+    cookie: str | None,
+    timeout_ms: int,
+    headless: bool,
+    profile_dir: Path | None = None,
+) -> tuple[str, str, str]:
+    """Single-page browser capture: open a browser, capture, raise if missing.
+
+    Thin wrapper over ``browser_session`` + ``capture_playlist_on_page`` that
+    preserves the original raise-on-failure behavior for one-off downloads.
+    Returns ``(playlist_url, title, cookie_header)`` where the cookie header
+    carries the browser session (including any Cloudflare clearance).
+    """
+    with browser_session(
+        headless, cookie, cookie_url=page_url, profile_dir=profile_dir
+    ) as capture:
+        playlist_url, title, cookie_header = capture_playlist_on_page(
+            capture, page_url, timeout_ms
+        )
+
     if not playlist_url:
         message = (
             "No .m3u8 URL was captured from the browser session. The video may "
@@ -622,7 +827,7 @@ def resolve_playlist_with_browser(
         )
         raise RuntimeError(message)
 
-    return playlist_url, title
+    return playlist_url, title or "video", cookie_header
 
 
 def resolve_playlist_from_page(page_url: str, cookie: str | None) -> tuple[str, str]:
@@ -655,7 +860,16 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "url",
-        help="Video page URL. If --m3u8 is used, this is used as the Referer.",
+        nargs="?",
+        help=(
+            "Video page URL for a single download. If --m3u8 is used, this is the "
+            "Referer. Omit it to enter interactive batch mode for a whole series."
+        ),
+    )
+    parser.add_argument(
+        "--batch",
+        action="store_true",
+        help="Force interactive batch mode even if a URL is given.",
     )
     parser.add_argument(
         "--m3u8",
@@ -719,13 +933,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--browser-timeout",
         type=int,
-        default=15000,
-        help="Browser capture timeout in milliseconds. Default: 15000",
+        default=30000,
+        help=(
+            "Browser capture timeout in milliseconds, applied to both the "
+            "Cloudflare wait and the playlist poll. Default: 30000"
+        ),
     )
     parser.add_argument(
         "--headless",
         action="store_true",
         help="Run Chromium in headless mode. By default, the browser is visible.",
+    )
+    parser.add_argument(
+        "--profile-dir",
+        default=str(DEFAULT_PROFILE_DIR),
+        help=(
+            "Persistent Chromium profile directory. A solved Cloudflare "
+            f"clearance is reused from here across runs. Default: {DEFAULT_PROFILE_DIR}"
+        ),
     )
     parser.add_argument(
         "--dump-html",
@@ -735,44 +960,85 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def run_single(args: argparse.Namespace, output_dir: Path) -> int:
+    """Resolve and download one video — the original single-URL behavior."""
+    if args.dump_html:
+        path = dump_html(args.url, args.cookie, output_dir)
+        print(f"Saved HTML to: {path}")
+        return 0
+
+    # Cookies for the download path: prefer cookies the browser earned (e.g.
+    # Cloudflare clearance), falling back to any user-supplied --cookie.
+    download_cookie = args.cookie
+
+    if args.m3u8:
+        playlist_url = args.m3u8
+        title = args.name or Path(urlparse(args.url).path.rstrip("/")).name or "video"
+    elif args.html_only:
+        playlist_url, title = resolve_playlist_from_page(args.url, args.cookie)
+    else:
+        playlist_url, title, browser_cookie = resolve_playlist_with_browser(
+            args.url,
+            args.cookie,
+            args.browser_timeout,
+            args.headless,
+            profile_dir=Path(args.profile_dir),
+        )
+        download_cookie = browser_cookie or args.cookie
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    filename = safe_filename(args.name or title)
+    output_path = output_dir / f"{filename}.{args.ext.lstrip('.')}"
+
+    print(f"HLS playlist: {playlist_url}")
+    run_downloader(
+        playlist_url=playlist_url,
+        output_path=output_path,
+        referer=args.url,
+        cookie=download_cookie,
+        ffmpeg_path=args.ffmpeg,
+        yt_dlp_path=args.yt_dlp,
+        engine=args.engine,
+        concurrent_fragments=args.concurrent_fragments,
+        preferred_audio=args.audio_language,
+    )
+    return 0
+
+
+def run_interactive_batch(args: argparse.Namespace, output_dir: Path) -> int:
+    """Prompt for a series plan and download it. Imported lazily to avoid a
+    circular import (batch imports from this module)."""
+    import batch
+
+    plan = batch.prompt_batch_plan(
+        output_dir=output_dir,
+        ext=args.ext,
+        cookie=args.cookie,
+        ffmpeg_path=args.ffmpeg,
+        yt_dlp_path=args.yt_dlp,
+        engine=args.engine,
+        concurrent_fragments=args.concurrent_fragments,
+        preferred_audio=args.audio_language,
+        headless=args.headless,
+        browser_timeout=args.browser_timeout,
+        profile_dir=Path(args.profile_dir),
+    )
+    if plan is None:
+        return 0
+
+    result = batch.run_batch(plan)
+    # Success if anything was downloaded or already present; pure failure -> 1.
+    succeeded = result.downloaded or result.already_present
+    return 0 if succeeded or not result.failed else 1
+
+
 def main() -> int:
     args = parse_args()
     output_dir = Path(args.output_dir)
     try:
-        if args.dump_html:
-            path = dump_html(args.url, args.cookie, output_dir)
-            print(f"Saved HTML to: {path}")
-            return 0
-
-        if args.m3u8:
-            playlist_url = args.m3u8
-            title = (
-                args.name or Path(urlparse(args.url).path.rstrip("/")).name or "video"
-            )
-        elif args.html_only:
-            playlist_url, title = resolve_playlist_from_page(args.url, args.cookie)
-        else:
-            playlist_url, title = resolve_playlist_with_browser(
-                args.url, args.cookie, args.browser_timeout, args.headless
-            )
-
-        output_dir.mkdir(parents=True, exist_ok=True)
-        filename = safe_filename(args.name or title)
-        output_path = output_dir / f"{filename}.{args.ext.lstrip('.')}"
-
-        print(f"HLS playlist: {playlist_url}")
-        run_downloader(
-            playlist_url=playlist_url,
-            output_path=output_path,
-            referer=args.url,
-            cookie=args.cookie,
-            ffmpeg_path=args.ffmpeg,
-            yt_dlp_path=args.yt_dlp,
-            engine=args.engine,
-            concurrent_fragments=args.concurrent_fragments,
-            preferred_audio=args.audio_language,
-        )
-        return 0
+        if args.batch or not args.url:
+            return run_interactive_batch(args, output_dir)
+        return run_single(args, output_dir)
     except HTTPError as exc:
         print(f"HTTP error: {exc}", file=sys.stderr)
     except subprocess.CalledProcessError as exc:
