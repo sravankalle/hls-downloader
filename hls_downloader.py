@@ -88,12 +88,20 @@ def browser_like_headers(cookie: str | None) -> dict[str, str]:
 
 
 def fetch_bytes(
-    url: str, cookie: str | None, referer: str | None = None
+    url: str,
+    cookie: str | None,
+    referer: str | None = None,
+    extra_headers: dict[str, str] | None = None,
+    range_header: str | None = None,
 ) -> tuple[bytes, str]:
     headers = browser_like_headers(cookie)
     headers["Accept"] = "*/*"
     if referer:
         headers["Referer"] = referer
+    if extra_headers:
+        headers.update(extra_headers)
+    if range_header:
+        headers["Range"] = range_header
 
     request = Request(url, headers=headers)
     with urlopen(request, timeout=30) as response:
@@ -108,11 +116,16 @@ def fetch_text(url: str, cookie: str | None) -> str:
 
 class HLSProxy:
     def __init__(
-        self, cookie: str | None, referer: str | None, preferred_audio: str | None
+        self,
+        cookie: str | None,
+        referer: str | None,
+        preferred_audio: str | None,
+        extra_headers: dict[str, str] | None = None,
     ) -> None:
         self.cookie = cookie
         self.referer = referer
         self.preferred_audio = preferred_audio
+        self.extra_headers = extra_headers
         self._url_by_id: dict[str, str] = {}
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -157,8 +170,19 @@ class HLSProxy:
             handler.send_error(404, "Unknown proxied URL")
             return
 
+        # Byte-range playlists (EXT-X-BYTERANGE) fetch each fragment with a
+        # Range header; the upstream signed host refuses a full-body fetch, so
+        # forward the client's Range request to the CDN.
+        range_header = handler.headers.get("Range")
+
         try:
-            data, content_type = fetch_bytes(upstream_url, self.cookie, self.referer)
+            data, content_type = fetch_bytes(
+                upstream_url,
+                self.cookie,
+                self.referer,
+                self.extra_headers,
+                range_header=range_header,
+            )
             if self.looks_like_playlist(upstream_url, data, content_type):
                 data = self.rewrite_playlist(upstream_url, data)
                 content_type = "application/vnd.apple.mpegurl"
@@ -554,8 +578,14 @@ def run_downloader(
     engine: str,
     concurrent_fragments: int,
     preferred_audio: str | None,
+    extra_headers: dict[str, str] | None = None,
 ) -> None:
-    proxy = HLSProxy(cookie=cookie, referer=referer, preferred_audio=preferred_audio)
+    proxy = HLSProxy(
+        cookie=cookie,
+        referer=referer,
+        preferred_audio=preferred_audio,
+        extra_headers=extra_headers,
+    )
     proxy.start()
     input_url = proxy.register(playlist_url, ".m3u8")
 
@@ -580,6 +610,87 @@ def run_downloader(
             run_ffmpeg(input_url, output_path, referer, cookie, ffmpeg_path)
     finally:
         proxy.stop()
+
+
+def stream_download_headers(referer: str | None, cookie: str | None) -> dict[str, str]:
+    """Headers a browser sends for a signed direct-file stream request.
+
+    Providers such as the codedew.com/groovy.monster chain accept the download
+    only when the request carries the same Origin, sec-ch-ua, and sec-fetch
+    headers a real player tab would send.
+    """
+    origin = ""
+    if referer:
+        parsed = urlparse(referer)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+
+    headers = {
+        "User-Agent": DEFAULT_USER_AGENT,
+        "Accept": "*/*",
+        "Accept-Encoding": "identity",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Origin": origin,
+        "Referer": f"{origin}/" if origin else referer or "",
+        "sec-ch-ua": '"Not=A?Brand";v="99", "Google Chrome";v="151", "Chromium";v="151"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "cross-site",
+    }
+    if cookie:
+        headers["Cookie"] = cookie
+    return headers
+
+
+def run_direct_download(
+    stream_url: str,
+    output_path: Path,
+    *,
+    referer: str | None,
+    cookie: str | None,
+    ffmpeg_path: str,
+    yt_dlp_path: str,
+    engine: str,
+    concurrent_fragments: int,
+    preferred_audio: str | None,
+) -> None:
+    """Stream a direct (non-HLS) video URL to ``output_path``.
+
+    Some providers hand out a signed direct file URL (captured from the
+    player's network traffic) rather than an m3u8 playlist. We replay that
+    request with browser-style headers. If the response turns out to be an HLS
+    playlist after all, we delegate to the usual HLS downloader.
+    """
+    request = Request(stream_url, headers=stream_download_headers(referer, cookie))
+    with urlopen(request, timeout=120) as response:
+        content_type = response.headers.get_content_type()
+        first_chunk = response.read(65536)
+
+        if first_chunk.lstrip().startswith(b"#EXTM3U") or "mpegurl" in content_type:
+            run_downloader(
+                playlist_url=stream_url,
+                output_path=output_path,
+                referer=referer,
+                cookie=cookie,
+                ffmpeg_path=ffmpeg_path,
+                yt_dlp_path=yt_dlp_path,
+                engine=engine,
+                concurrent_fragments=concurrent_fragments,
+                preferred_audio=preferred_audio,
+                extra_headers=stream_download_headers(referer, cookie),
+            )
+            return
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(output_path, "wb") as out:
+            out.write(first_chunk)
+            while True:
+                chunk = response.read(65536)
+                if not chunk:
+                    break
+                out.write(chunk)
+    print(f"Saved: {output_path}")
 
 
 def _import_playwright() -> Any:
@@ -611,17 +722,21 @@ class CapturePage:
         # of leaving an extra empty tab around.
         self.page = context.pages[0] if context.pages else context.new_page()
         self.found_urls: list[str] = []
+        self.all_urls: list[str] = []
         self._navigated_once = False
 
         self.page.on("request", lambda request: self._remember(request.url))
         self.page.on("response", lambda response: self._remember(response.url))
 
     def _remember(self, url: str) -> None:
+        if url not in self.all_urls:
+            self.all_urls.append(url)
         if ".m3u8" in url.lower() and url not in self.found_urls:
             self.found_urls.append(url)
 
     def reset(self) -> None:
         self.found_urls.clear()
+        self.all_urls.clear()
 
     def navigate(self, url: str, timeout_ms: int) -> None:
         """Go to ``url``: a real load the first time, in-page navigation after.
@@ -966,6 +1081,29 @@ def run_single(args: argparse.Namespace, output_dir: Path) -> int:
         path = dump_html(args.url, args.cookie, output_dir)
         print(f"Saved HTML to: {path}")
         return 0
+
+    # A registered provider (matched by hostname) knows how to read its own
+    # listing page, so hand the whole episode list to it before falling back to
+    # the generic page-scrape resolution below.
+    import providers
+
+    provider = providers.match_provider(args.url)
+    if provider:
+        return providers.run_provider(
+            provider,
+            args.url,
+            output_dir=output_dir,
+            ext=args.ext,
+            cookie=args.cookie,
+            ffmpeg_path=args.ffmpeg,
+            yt_dlp_path=args.yt_dlp,
+            engine=args.engine,
+            concurrent_fragments=args.concurrent_fragments,
+            preferred_audio=args.audio_language,
+            headless=args.headless,
+            browser_timeout=args.browser_timeout,
+            profile_dir=Path(args.profile_dir),
+        )
 
     # Cookies for the download path: prefer cookies the browser earned (e.g.
     # Cloudflare clearance), falling back to any user-supplied --cookie.
